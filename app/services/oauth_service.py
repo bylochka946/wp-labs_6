@@ -2,13 +2,16 @@ import httpx
 import secrets
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
-from sqlalchemy.orm import Session
 from uuid import UUID
+from uuid import uuid4
 
-from app.models.user import User
+from pymongo.database import Database
+from app.db_documents import UserDoc, mongo_user
 from app.utils.jwt import JWTService
 from app.utils.hashing import TokenHasher
 from app.config import settings
+from app.common.cache.cache_keys import CacheKeys
+from app.common.cache.redis_cache import cache
 
 
 class OAuthService:
@@ -177,91 +180,96 @@ class OAuthService:
     
     @staticmethod
     def find_or_create_oauth_user(
-        db: Session,
+        db: Database,
         provider: str,
         provider_id: str,
         email: str
-    ) -> User:
+    ) -> UserDoc:
         """
         Поиск или создание пользователя через OAuth.
         """
-        # Определяем поле провайдера
-        provider_field = "yandex_id" if provider == "yandex" else "vk_id"
+        users = db["users"]
         
         # Ищем по provider_id
         if provider == "yandex":
-            user = db.query(User).filter(
-                User.yandex_id == provider_id,
-                User.deleted_at.is_(None)
-            ).first()
+            doc = users.find_one({"yandex_id": provider_id, "deleted_at": None})
         else:
-            user = db.query(User).filter(
-                User.vk_id == provider_id,
-                User.deleted_at.is_(None)
-            ).first()
+            doc = users.find_one({"vk_id": provider_id, "deleted_at": None})
+        user = mongo_user(doc)
         
         if user:
             return user
         
         # Ищем по email
-        user = db.query(User).filter(
-            User.email == email,
-            User.deleted_at.is_(None)
-        ).first()
+        doc = users.find_one({"email": email, "deleted_at": None})
+        user = mongo_user(doc)
         
         if user:
             # Привязываем provider_id к существующему пользователю
             if provider == "yandex":
-                user.yandex_id = provider_id
+                users.update_one({"_id": str(user.id)}, {"$set": {"yandex_id": provider_id, "updated_at": datetime.utcnow()}})
             else:
-                user.vk_id = provider_id
-            db.commit()
-            db.refresh(user)
-            return user
+                users.update_one({"_id": str(user.id)}, {"$set": {"vk_id": provider_id, "updated_at": datetime.utcnow()}})
+            doc2 = users.find_one({"_id": str(user.id)})
+            user2 = mongo_user(doc2)
+            assert user2 is not None
+            return user2
         
         # Создаем нового пользователя
-        user = User(
-            email=email,
-            password_hash=None  # OAuth пользователь без пароля
-        )
-        
-        if provider == "yandex":
-            user.yandex_id = provider_id
-        else:
-            user.vk_id = provider_id
-        
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-        
-        return user
+        now = datetime.utcnow()
+        doc_new: Dict[str, Any] = {
+            "_id": str(uuid4()),
+            "email": email,
+            "password_hash": None,
+            "yandex_id": provider_id if provider == "yandex" else None,
+            "vk_id": provider_id if provider == "vk" else None,
+            "created_at": now,
+            "updated_at": now,
+            "deleted_at": None,
+        }
+        users.insert_one(doc_new)
+        user_new = mongo_user(doc_new)
+        assert user_new is not None
+        return user_new
     
     @staticmethod
     def create_oauth_session(
-        db: Session,
-        user: User
+        db: Database,
+        user: UserDoc
     ) -> tuple[str, str]:
         """
         Создание сессии для OAuth пользователя.
         """
         from datetime import timedelta
-        from app.models.token import Token
         
         # Генерируем токены
         access_token = JWTService.create_access_token(user.id)
         refresh_token = JWTService.create_refresh_token(user.id)
+
+        # Регистрируем access jti в Redis
+        payload = JWTService.verify_access_token(access_token)
+        if payload and payload.get("jti"):
+            ttl = settings.JWT_ACCESS_EXPIRATION * 60
+            cache.set_string(
+                CacheKeys.user_access_jti(user.id, str(payload["jti"])),
+                "valid",
+                ttl_seconds=ttl,
+            )
         
         # Сохраняем хеш refresh токена в БД
         refresh_token_hash = TokenHasher.hash_token(refresh_token)
         expires_at = datetime.utcnow() + timedelta(minutes=settings.JWT_REFRESH_EXPIRATION)
         
-        token_record = Token(
-            user_id=user.id,
-            token_hash=refresh_token_hash,
-            expires_at=expires_at
+        tokens = db["tokens"]
+        tokens.insert_one(
+            {
+                "_id": str(uuid4()),
+                "user_id": str(user.id),
+                "token_hash": refresh_token_hash,
+                "expires_at": expires_at,
+                "revoked": False,
+                "created_at": datetime.utcnow(),
+            }
         )
-        
-        db.add(token_record)
-        db.commit()
         
         return access_token, refresh_token

@@ -1,56 +1,79 @@
-from sqlalchemy.orm import Session
-from sqlalchemy import select
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
 from uuid import UUID
+from uuid import uuid4
 
-from app.models.user import User
-from app.models.token import Token
+from pymongo.database import Database
+
+from app.db_documents import UserDoc, TokenDoc, mongo_user, mongo_token
 from app.schemas.auth import UserRegister, UserLogin
 from app.utils.hashing import PasswordHasher, TokenHasher
 from app.utils.jwt import JWTService
 from app.config import settings
+from app.common.cache.cache_keys import CacheKeys
+from app.common.cache.redis_cache import cache
 
 
 class AuthManager:
     """Менеджер аутентификации - бизнес-логика"""
+
+    @staticmethod
+    def _register_access_jti_in_redis(user_id: UUID, access_token: str) -> None:
+        """
+        Сохраняем JTI access токена в Redis с TTL = срок жизни access токена.
+
+        Ключ: wp:auth:user:{userId}:access:jti:{jti}
+        Значение: "valid" (можно и userId, но без персональных данных)
+        """
+        payload = JWTService.verify_access_token(access_token)
+        if payload is None:
+            return
+
+        jti = payload.get("jti")
+        if not jti:
+            return
+
+        ttl = settings.JWT_ACCESS_EXPIRATION * 60
+        cache.set_string(CacheKeys.user_access_jti(user_id, str(jti)), "valid", ttl_seconds=ttl)
     
     @staticmethod
-    def register_user(db: Session, register_data: UserRegister) -> User:
+    def register_user(db: Database, register_data: UserRegister) -> UserDoc:
         """
         Регистрация нового пользователя.
         """
-        # Проверяем, нет ли уже пользователя с таким email
-        existing_user = db.execute(
-            select(User).where(
-                User.email == register_data.email,
-                User.deleted_at.is_(None)
-            )
-        ).scalar_one_or_none()
+        users = db["users"]
+
+        # Проверяем, нет ли уже пользователя с таким email (исключая удалённых)
+        existing = users.find_one({"email": register_data.email, "deleted_at": None})
         
-        if existing_user:
+        if existing:
             raise ValueError("User with this email already exists")
         
         # Хешируем пароль (bcrypt автоматически генерирует соль)
         password_hash = PasswordHasher.hash_password(register_data.password)
         
-        # Создаем пользователя
-        user = User(
-            email=register_data.email,
-            password_hash=password_hash
-        )
-        
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-        
+        now = datetime.utcnow()
+        doc = {
+            "_id": str(uuid4()),
+            "email": register_data.email,
+            "password_hash": password_hash,
+            "yandex_id": None,
+            "vk_id": None,
+            "created_at": now,
+            "updated_at": now,
+            "deleted_at": None,
+        }
+
+        users.insert_one(doc)
+        user = mongo_user(doc)
+        assert user is not None
         return user
     
     @staticmethod
     def register_and_login(
-        db: Session, 
+        db: Database, 
         register_data: UserRegister
-    ) -> Tuple[User, str, str]:
+    ) -> Tuple[UserDoc, str, str]:
         """
         Регистрация с автоматическим входом.
         """
@@ -60,37 +83,39 @@ class AuthManager:
         # Генерируем токены
         access_token = JWTService.create_access_token(user.id)
         refresh_token = JWTService.create_refresh_token(user.id)
+
+        # Регистрируем access jti в Redis (для мгновенной инвалидации)
+        AuthManager._register_access_jti_in_redis(user.id, access_token)
         
-        # Сохраняем хеш refresh токена в БД
+        # Сохраняем хеш refresh токена в MongoDB
         refresh_token_hash = TokenHasher.hash_token(refresh_token)
         expires_at = datetime.utcnow() + timedelta(minutes=settings.JWT_REFRESH_EXPIRATION)
-        
-        token_record = Token(
-            user_id=user.id,
-            token_hash=refresh_token_hash,
-            expires_at=expires_at
+
+        tokens = db["tokens"]
+        tokens.insert_one(
+            {
+                "_id": str(uuid4()),
+                "user_id": str(user.id),
+                "token_hash": refresh_token_hash,
+                "expires_at": expires_at,
+                "revoked": False,
+                "created_at": datetime.utcnow(),
+            }
         )
-        
-        db.add(token_record)
-        db.commit()
         
         return user, access_token, refresh_token
     
     @staticmethod
     def login_user(
-        db: Session, 
+        db: Database,
         login_data: UserLogin
-    ) -> Tuple[User, str, str]:
+    ) -> Tuple[UserDoc, str, str]:
         """
         Вход пользователя (логин).
         """
-        # Находим пользователя по email
-        user = db.execute(
-            select(User).where(
-                User.email == login_data.email,
-                User.deleted_at.is_(None)
-            )
-        ).scalar_one_or_none()
+        users = db["users"]
+        doc = users.find_one({"email": login_data.email, "deleted_at": None})
+        user = mongo_user(doc)
         
         if not user:
             raise ValueError("Invalid email or password")
@@ -106,25 +131,30 @@ class AuthManager:
         # Генерируем токены
         access_token = JWTService.create_access_token(user.id)
         refresh_token = JWTService.create_refresh_token(user.id)
+
+        AuthManager._register_access_jti_in_redis(user.id, access_token)
         
-        # Сохраняем хеш refresh токена в БД (для возможности отзыва)
+        # Сохраняем хеш refresh токена в MongoDB (для возможности отзыва)
         refresh_token_hash = TokenHasher.hash_token(refresh_token)
         expires_at = datetime.utcnow() + timedelta(minutes=settings.JWT_REFRESH_EXPIRATION)
-        
-        token_record = Token(
-            user_id=user.id,
-            token_hash=refresh_token_hash,
-            expires_at=expires_at
+
+        tokens = db["tokens"]
+        tokens.insert_one(
+            {
+                "_id": str(uuid4()),
+                "user_id": str(user.id),
+                "token_hash": refresh_token_hash,
+                "expires_at": expires_at,
+                "revoked": False,
+                "created_at": datetime.utcnow(),
+            }
         )
-        
-        db.add(token_record)
-        db.commit()
         
         return user, access_token, refresh_token
     
     @staticmethod
     def refresh_tokens(
-        db: Session, 
+        db: Database, 
         refresh_token: str
     ) -> Tuple[str, str]:
         """
@@ -143,13 +173,9 @@ class AuthManager:
         # Хешируем предоставленный токен для поиска в БД
         token_hash = TokenHasher.hash_token(refresh_token)
         
-        # Находим токен в БД
-        token_record = db.execute(
-            select(Token).where(
-                Token.token_hash == token_hash,
-                Token.user_id == UUID(user_id)
-            )
-        ).scalar_one_or_none()
+        tokens = db["tokens"]
+        doc = tokens.find_one({"token_hash": token_hash, "user_id": str(UUID(user_id))})
+        token_record = mongo_token(doc)
         
         if not token_record:
             raise ValueError("Token not found in database")
@@ -165,79 +191,63 @@ class AuthManager:
         # Генерируем новую пару токенов
         new_access_token = JWTService.create_access_token(UUID(user_id))
         new_refresh_token = JWTService.create_refresh_token(UUID(user_id))
+
+        AuthManager._register_access_jti_in_redis(UUID(user_id), new_access_token)
         
         # Отзываем старый токен
-        token_record.revoke()
-        
+        # Отзываем старый refresh токен
+        tokens.update_one({"_id": str(token_record.id)}, {"$set": {"revoked": True}})
+
         # Сохраняем новый refresh токен
         new_token_hash = TokenHasher.hash_token(new_refresh_token)
         new_expires_at = datetime.utcnow() + timedelta(minutes=settings.JWT_REFRESH_EXPIRATION)
-        
-        new_token_record = Token(
-            user_id=UUID(user_id),
-            token_hash=new_token_hash,
-            expires_at=new_expires_at
+
+        tokens.insert_one(
+            {
+                "_id": str(uuid4()),
+                "user_id": str(UUID(user_id)),
+                "token_hash": new_token_hash,
+                "expires_at": new_expires_at,
+                "revoked": False,
+                "created_at": datetime.utcnow(),
+            }
         )
-        
-        db.add(new_token_record)
-        db.commit()
         
         return new_access_token, new_refresh_token
     
     @staticmethod
-    def logout_user(db: Session, refresh_token: str) -> bool:
+    def logout_user(db: Database, refresh_token: str) -> bool:
         """
         Завершение текущей сессии (отзыв токена).
         """
         token_hash = TokenHasher.hash_token(refresh_token)
         
-        token_record = db.execute(
-            select(Token).where(Token.token_hash == token_hash)
-        ).scalar_one_or_none()
-        
-        if token_record:
-            token_record.revoke()
-            db.commit()
+        tokens = db["tokens"]
+        res = tokens.update_one({"token_hash": token_hash, "revoked": False}, {"$set": {"revoked": True}})
+        if res.matched_count > 0:
             return True
         
         return False
     
     @staticmethod
-    def logout_all_user_sessions(db: Session, user_id: UUID) -> int:
+    def logout_all_user_sessions(db: Database, user_id: UUID) -> int:
         """
         Завершение всех сессий пользователя.
         """
-        tokens = db.execute(
-            select(Token).where(
-                Token.user_id == user_id,
-                Token.revoked == False
-            )
-        ).scalars().all()
-        
-        count = 0
-        for token in tokens:
-            token.revoke()
-            count += 1
-        
-        db.commit()
-        return count
+        tokens = db["tokens"]
+        res = tokens.update_many({"user_id": str(user_id), "revoked": False}, {"$set": {"revoked": True}})
+        return int(res.modified_count)
     
     @staticmethod
-    def get_user_by_id(db: Session, user_id: UUID) -> Optional[User]:
+    def get_user_by_id(db: Database, user_id: UUID) -> Optional[UserDoc]:
         """Получение пользователя по ID"""
-        return db.execute(
-            select(User).where(
-                User.id == user_id,
-                User.deleted_at.is_(None)
-            )
-        ).scalar_one_or_none()
+        users = db["users"]
+        doc = users.find_one({"_id": str(user_id), "deleted_at": None})
+        return mongo_user(doc)
     
     @staticmethod
-    def get_user_by_email(db: Session, email: str) -> Optional[User]:
+    def get_user_by_email(db: Database, email: str) -> Optional[UserDoc]:
         """Получение пользователя по email"""
-        return db.execute(
-            select(User).where(
-                User.email == email,
-                User.deleted_at.is_(None)
-            )
-        ).scalar_one_or_none()
+        users = db["users"]
+        doc = users.find_one({"email": email, "deleted_at": None})
+        return mongo_user(doc)

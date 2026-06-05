@@ -1,62 +1,82 @@
 services:
-  postgres:
-    image: postgres:16
-    container_name: wp_labs_db
+  mongo:
+    image: mongo:6
+    platform: linux/amd64
+    container_name: wp_labs_mongo
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${DB_USER}
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-      POSTGRES_DB: ${DB_NAME}
+      MONGO_INITDB_ROOT_USERNAME: ${DB_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${DB_PASSWORD}
     ports:
-      - "5432:5432"
+      - "27017:27017"
     volumes:
-      - wp_labs_postgres:/var/lib/postgresql/data
+      - wp_labs_mongo:/data/db
     networks:
       - wp_labs_network
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    platform: linux/amd64
+    container_name: wp_labs_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - wp_labs_redis:/data
+    networks:
+      - wp_labs_network
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "--pass", "${REDIS_PASSWORD}", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
 
   app:
     build: .
+    command: python -m uvicorn main:app --host 0.0.0.0 --port 4200
+    platform: linux/amd64
     container_name: wp_labs_app
     restart: unless-stopped
     environment:
       # Application Environment
       APP_ENV: ${APP_ENV}
-      # Database Configuration
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_USER: ${DB_USER}
-      DB_PASSWORD: ${DB_PASSWORD}
-      DB_NAME: ${DB_NAME}
+      # MongoDB Configuration
+      MONGO_URI: ${MONGO_URI}
       PORT: 4200
       # JWT Configuration
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
       JWT_ACCESS_EXPIRATION: ${JWT_ACCESS_EXPIRATION}
       JWT_REFRESH_EXPIRATION: ${JWT_REFRESH_EXPIRATION}
+      # Redis / Cache
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CACHE_TTL_DEFAULT: ${CACHE_TTL_DEFAULT}
       # OAuth Yandex Configuration
       YANDEX_CLIENT_ID: ${YANDEX_CLIENT_ID}
       YANDEX_CLIENT_SECRET: ${YANDEX_CLIENT_SECRET}
       YANDEX_REDIRECT_URI: ${YANDEX_REDIRECT_URI}
-      # OAuth VK Configuration
-      VK_CLIENT_ID: ${VK_CLIENT_ID}
-      VK_CLIENT_SECRET: ${VK_CLIENT_SECRET}
-      VK_REDIRECT_URI: ${VK_REDIRECT_URI}
     ports:
       - "4200:4200"
     depends_on:
-      postgres:
+      mongo:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     networks:
       - wp_labs_network
-    # Примечание: Убедитесь, что точка входа приложения запускает миграции перед стартом приложения
+    # Примечание: MongoDB не требует SQL миграций
 
 volumes:
-  wp_labs_postgres:
+  wp_labs_mongo:
+  wp_labs_redis:
 
 networks:
   wp_labs_network:

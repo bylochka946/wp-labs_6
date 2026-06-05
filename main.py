@@ -4,10 +4,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.models import OpenAPI
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy.exc import IntegrityError
 import logging
 
-from app.database import engine, Base
+from app.database import get_mongo_client, init_mongo
 from app.controllers.item_controller import router as items_router
 from app.controllers.auth_controller import router as auth_router
 from app.config import settings
@@ -22,7 +21,7 @@ docs_url = "/api/docs" if is_development else None
 redoc_url = "/api/redoc" if is_development else None
 
 app = FastAPI(
-    title="WP Labs API - Лабораторная работа №4",
+    title="WP Labs API - Лабораторная работа №6",
     description="""
 REST API с аутентификацией, авторизацией, OAuth 2.0 и JWT.
 
@@ -44,7 +43,7 @@ REST API с аутентификацией, авторизацией, OAuth 2.0 
 - **Development**: документация доступна на `/api/docs`
 - **Production**: документация отключена (404)
 """,
-    version="4.0.0",
+    version="6.0.0",
     docs_url=docs_url,  # Отключаем в production
     redoc_url=redoc_url,  # Отключаем в production
     openapi_tags=[
@@ -82,6 +81,13 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(items_router)
 
+# Startup: ensure Mongo indexes exist
+@app.on_event("startup")
+def _startup() -> None:
+    client = get_mongo_client()
+    db = client[settings.DB_NAME]
+    init_mongo(db)
+
 # Обработчики ошибок
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -99,15 +105,6 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail}
-    )
-
-@app.exception_handler(IntegrityError)
-async def integrity_error_handler(request: Request, exc: IntegrityError):
-    """Обработка конфликтов данных (409 Conflict)"""
-    logger.error(f"Integrity error: {exc}")
-    return JSONResponse(
-        status_code=409,
-        content={"detail": "Data conflict"}
     )
 
 @app.exception_handler(Exception)

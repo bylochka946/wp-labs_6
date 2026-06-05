@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 from datetime import datetime, timedelta
 from typing import Dict, Any
 
@@ -10,6 +10,10 @@ from app.services.auth_manager import AuthManager
 from app.services.auth_service import AuthService
 from app.services.oauth_service import OAuthService
 from app.config import settings
+from app.common.cache.cache_keys import CacheKeys
+from app.common.cache.redis_cache import cache
+from app.utils.jwt import JWTService
+from uuid import UUID
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -114,7 +118,7 @@ def clear_token_cookies(response: Response) -> Response:
 async def register(
     register_data: UserRegister,
     response: Response,
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """
     Регистрация нового пользователя.
@@ -181,7 +185,7 @@ async def register(
 async def login(
     login_data: UserLogin,
     response: Response,
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """
     Вход пользователя (логин).
@@ -232,7 +236,7 @@ async def login(
 async def refresh_tokens(
     request: Request,
     response: Response,
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """
     Обновление пары токенов.
@@ -240,6 +244,7 @@ async def refresh_tokens(
     """
     # Извлекаем refresh токен из cookies
     refresh_token = request.cookies.get("refresh_token")
+    old_access_token = request.cookies.get("access_token")
     
     if not refresh_token:
         raise HTTPException(
@@ -252,6 +257,16 @@ async def refresh_tokens(
         new_access_token, new_refresh_token = AuthManager.refresh_tokens(
             db, refresh_token
         )
+
+        # Best-effort инвалидация старого access jti (если он есть)
+        if old_access_token:
+            old_payload = JWTService.decode_access_token_no_exp(old_access_token)
+            if old_payload and old_payload.get("sub") and old_payload.get("jti"):
+                try:
+                    user_id = UUID(old_payload["sub"])
+                    cache.delete(CacheKeys.user_access_jti(user_id, str(old_payload["jti"])))
+                except Exception:
+                    pass
         
         # Устанавливаем новые токены в cookies
         create_token_response(response, new_access_token, new_refresh_token)
@@ -297,7 +312,7 @@ async def refresh_tokens(
     }
 )
 async def whoami(
-    current_user: UserResponse = Depends(AuthService.get_current_user)
+    current_user: UserResponse = Depends(AuthService.get_current_user_profile_cached)
 ):
     """
     Проверка статуса авторизации и получение данных пользователя.
@@ -323,7 +338,7 @@ async def whoami(
 async def logout(
     request: Request,
     response: Response,
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """
     Завершение текущей сессии.
@@ -331,12 +346,24 @@ async def logout(
     """
     # Извлекаем refresh токен из cookies
     refresh_token = request.cookies.get("refresh_token")
+    access_token = request.cookies.get("access_token")
     
     if refresh_token:
         try:
             AuthManager.logout_user(db, refresh_token)
         except Exception:
             pass  # Игнорируем ошибки при выходе
+
+    # Инвалидация access jti и профиля (best-effort; logout не требует аутентификации)
+    if access_token:
+        payload = JWTService.decode_access_token_no_exp(access_token)
+        if payload and payload.get("sub") and payload.get("jti"):
+            try:
+                user_id = UUID(payload["sub"])
+                cache.delete(CacheKeys.user_access_jti(user_id, str(payload["jti"])))
+                cache.delete(CacheKeys.user_profile(user_id))
+            except Exception:
+                pass
     
     # Очищаем cookies
     clear_token_cookies(response)
@@ -380,8 +407,8 @@ async def logout(
 )
 async def logout_all(
     response: Response,
-    db: Session = Depends(get_db),
-    current_user: UserResponse = Depends(AuthService.get_current_user)
+    db: Database = Depends(get_db),
+    current_user: UserResponse = Depends(AuthService.get_current_user_profile_cached)
 ):
     """
     Завершение всех сессий пользователя.
@@ -389,6 +416,10 @@ async def logout_all(
     """
     try:
         count = AuthManager.logout_all_user_sessions(db, current_user.id)
+
+        # Инвалидация всех access jti пользователя + профиль
+        cache.delete_by_pattern(CacheKeys.user_access_jti_pattern(current_user.id))
+        cache.delete(CacheKeys.user_profile(current_user.id))
         
         # Очищаем cookies
         clear_token_cookies(response)
@@ -477,7 +508,7 @@ async def oauth_callback(
     code: str,
     state: str,
     response: Response,
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """
     Обработка ответа от OAuth провайдера.
@@ -620,7 +651,7 @@ password_reset_tokens: Dict[str, Dict[str, Any]] = {}
 )
 async def forgot_password(
     reset_request: PasswordResetRequest,
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """
     Запрос на сброс пароля.
@@ -680,7 +711,7 @@ async def forgot_password(
 )
 async def reset_password(
     reset_data: PasswordReset,
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """
     Установка нового пароля с использованием токена сброса.
@@ -716,8 +747,11 @@ async def reset_password(
     
     # Хешируем новый пароль и обновляем
     from app.utils.hashing import PasswordHasher
-    user.password_hash = PasswordHasher.hash_password(reset_data.new_password)
-    db.commit()
+    new_hash = PasswordHasher.hash_password(reset_data.new_password)
+    db["users"].update_one(
+        {"_id": str(user.id)},
+        {"$set": {"password_hash": new_hash, "updated_at": datetime.utcnow()}},
+    )
     
     # Удаляем использованный токен (одноразовый)
     del password_reset_tokens[reset_data.token]

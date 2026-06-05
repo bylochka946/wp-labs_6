@@ -1,5 +1,5 @@
-# Лабораторная работа №4
-## Тема: Автоматизированное документирование REST API с использованием OpenAPI (Swagger)
+# Лабораторная работа №6
+## Тема: Миграция слоя персистентности на MongoDB (NoSQL)
 
 ### Краткое описание проекта
 
@@ -12,8 +12,10 @@ REST API с полной автоматизированной документа
 - **Soft Delete** для ресурсов
 - **Сброс пароля** через email-токен
 - **Управление сессиями** (отзыв токенов, logout all)
+- **Redis кеширование** часто читаемых данных (списки items, профиль пользователя)
+- **Хранение JTI access токенов в Redis** для мгновенной инвалидации доступа (logout до истечения JWT)
 - **Разделение конфигурации** для development/production режимов
-- Технологии: Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL 16, Docker
+- Технологии: Python 3.11, FastAPI, MongoDB 6, PyMongo, Redis 7, Docker
 
 ### Документация API
 
@@ -27,12 +29,11 @@ REST API с полной автоматизированной документа
 
 ### Пример файла переменных окружения (.env.example)
 
-# Database Configuration (PostgreSQL)
+# Database Configuration (MongoDB)
 DB_USER=student
 DB_PASSWORD=student_secure_password
 DB_NAME=wp_labs
-DB_HOST=localhost
-DB_PORT=5432
+MONGO_URI="mongodb://student:student_secure_password@mongo:27017/wp_labs?authSource=admin"
 
 # JWT Configuration
 # Секретные ключи для подписи JWT токенов
@@ -49,6 +50,57 @@ YANDEX_CLIENT_ID=your_yandex_client_id
 YANDEX_CLIENT_SECRET=your_yandex_client_secret
 YANDEX_REDIRECT_URI=http://localhost:4200/auth/oauth/yandex/callback
 
+# Redis / Cache Configuration
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_PASSWORD=redis_secure_password_change_in_prod
+CACHE_TTL_DEFAULT=300
+
+## Redis: что кешируем и как инвалидируем
+
+### Items list (Cache-Aside)
+- Endpoint: `GET /items?page=1&limit=10`
+- Ключ: `wp:items:list:page:1:limit:10`
+- TTL: `CACHE_TTL_DEFAULT`
+
+Инвалидация:
+- `POST /items` → удаляем `wp:items:list:*`
+- `PUT/PATCH/DELETE /items/{id}` → удаляем `wp:items:list:*` и `wp:items:item:{id}`
+
+### Профиль пользователя (whoami)
+- Endpoint: `GET /auth/whoami`
+- Ключ: `wp:users:profile:{userId}`
+- TTL: `CACHE_TTL_DEFAULT`
+
+Инвалидация:
+- `POST /auth/logout` → удаляем профиль + access jti (best-effort)
+- `POST /auth/logout-all` → удаляем профиль + все access jti пользователя
+
+### Access JTI (реестр активных access токенов)
+- Ключ: `wp:auth:user:{userId}:access:jti:{jti}`
+- Значение: `"valid"`
+- TTL: `JWT_ACCESS_EXPIRATION * 60`
+
+Проверка:
+- После проверки подписи access JWT дополнительно проверяется наличие ключа JTI в Redis.
+- Если ключ отсутствует → `401 Session has been revoked`.
+
+## Redis CLI (проверка)
+
+Подключение:
+
+```bash
+docker exec -it wp_labs_redis redis-cli --pass <REDIS_PASSWORD>
+```
+
+Команды:
+
+```bash
+KEYS "wp:*"
+GET "wp:items:list:page:1:limit:10"
+TTL "wp:items:list:page:1:limit:10"
+```
+
 ## Использование Swagger UI для тестирования API
 
 ### 1. Запуск приложения в режиме разработки
@@ -58,7 +110,7 @@ YANDEX_REDIRECT_URI=http://localhost:4200/auth/oauth/yandex/callback
 APP_ENV=development
 
 # Запуск через Docker
-docker-compose up --build
+docker compose up --build
 ```
 
 ### 2. Открытие документации
@@ -98,18 +150,32 @@ docker-compose up --build
 APP_ENV=production
 
 # Перезапустите приложение
-docker-compose down
-docker-compose up --build
+docker compose down
+docker compose up --build
 ```
 
 Теперь при попытке доступа к `/api/docs` вы получите **404 Not Found**.
 
+## MongoDB: проверка данных (Compass / CLI)
 
-# OAuth VK Configuration
-# https://dev.vk.com/
-VK_CLIENT_ID=your_vk_client_id
-VK_CLIENT_SECRET=your_vk_client_secret
-VK_REDIRECT_URI=http://localhost:4200/auth/oauth/vk/callback
+После тестов API вы можете убедиться, что данные действительно сохраняются как документы.
+
+- **MongoDB Compass**: подключитесь по URI из `MONGO_URI` (для docker: хост `localhost`, порт `27017`, логин/пароль из `DB_USER/DB_PASSWORD`)
+- **mongosh** (пример):
+
+```bash
+mongosh "mongodb://student:student_secure_password@localhost:27017/wp_labs?authSource=admin"
+```
+
+И далее:
+
+```javascript
+use wp_labs
+db.users.find().pretty()
+db.items.find().pretty()
+db.tokens.find().pretty()
+```
+
 
 #### Примера запросов
 
@@ -182,9 +248,3 @@ GET /auth/oauth/yandex - OAuth инициация
 ```bash
 curl -X GET http://localhost:4200/auth/oauth/yandex ^
 ```
-
-https://passport.yandex.ru/profile
-
-http://localhost:4200/auth/oauth/yandex
-
-http://localhost:4200/auth/oauth/yandex/callback

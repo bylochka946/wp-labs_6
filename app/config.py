@@ -8,16 +8,29 @@ class Settings:
     # Application Environment
     APP_ENV: str = os.getenv("APP_ENV", "development")
     
-    # Database Configuration
-    DB_USER: str = os.getenv("DB_USER")
-    DB_PASSWORD: str = os.getenv("DB_PASSWORD")
-    DB_NAME: str = os.getenv("DB_NAME")
-    DB_HOST: str = os.getenv("DB_HOST")
-    DB_PORT: str = os.getenv("DB_PORT")
-    
+    # MongoDB Configuration
+    # Основной способ настройки — через MONGO_URI.
+    # DB_USER/DB_PASSWORD/DB_NAME оставляем, потому что:
+    # - ими инициализируется Mongo в docker-compose (MONGO_INITDB_ROOT_*)
+    # - из них удобно собирать URI по умолчанию для локального запуска
+    DB_USER: str = os.getenv("DB_USER", "")
+    DB_PASSWORD: str = os.getenv("DB_PASSWORD", "")
+    DB_NAME: str = os.getenv("DB_NAME", "wp_labs")
+    MONGO_URI: str = os.getenv("MONGO_URI", "")
+
     @property
-    def DATABASE_URL(self) -> str:
-        return f"postgresql://{self.DB_USER}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
+    def mongo_uri(self) -> str:
+        """
+        Возвращает строку подключения к MongoDB.
+
+        Приоритет:
+        - если MONGO_URI задан — используем его
+        - иначе собираем URI по умолчанию (локальный Mongo без auth)
+        """
+        if self.MONGO_URI:
+            return self.MONGO_URI
+        # fallback: локальный Mongo без авторизации (удобно для разработки)
+        return f"mongodb://localhost:27017/{self.DB_NAME}"
     
     # JWT Configuration
     JWT_ACCESS_SECRET: str = os.getenv("JWT_ACCESS_SECRET", "access_secret_key")
@@ -43,5 +56,12 @@ class Settings:
     VK_AUTH_URL: str = "https://oauth.vk.com/authorize"
     VK_TOKEN_URL: str = "https://oauth.vk.com/access_token"
     VK_USER_INFO_URL: str = "https://api.vk.com/method/users.get"
+
+    # Redis / Cache Configuration
+    REDIS_HOST: str = os.getenv("REDIS_HOST", "redis")
+    REDIS_PORT: int = int(os.getenv("REDIS_PORT", "6379"))
+    # Пароль хранится в env, в коде не хардкодим
+    REDIS_PASSWORD: str = os.getenv("REDIS_PASSWORD", "")
+    CACHE_TTL_DEFAULT: int = int(os.getenv("CACHE_TTL_DEFAULT", "300"))
 
 settings = Settings()

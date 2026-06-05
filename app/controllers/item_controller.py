@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 from typing import List
+from uuid import UUID
 
 from app.database import get_db
 from app.schemas.item import (
@@ -8,9 +9,8 @@ from app.schemas.item import (
     PaginationParams, ItemListResponse
 )
 from app.services.item_service import ItemService
-from app.utils.pagination import get_paginated_response
 from app.services.auth_service import AuthService
-from app.models.user import User
+from app.db_documents import UserDoc
 
 router = APIRouter(prefix="/items", tags=["items"])
 
@@ -58,11 +58,43 @@ router = APIRouter(prefix="/items", tags=["items"])
 )
 def create_item(
     item_data: ItemCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(AuthService.get_current_user)
+    db: Database = Depends(get_db),
+    current_user: UserDoc = Depends(AuthService.get_current_user)
 ):
     """Создать новый элемент (только для аутентифицированных пользователей)"""
     return ItemService.create_item(db, item_data, current_user.id)
+
+
+@router.get(
+    "/{item_id}",
+    response_model=ItemResponse,
+    summary="Получить элемент по ID",
+    description="Возвращает один активный (не удалённый) элемент по UUID. Не требует аутентификации.",
+    responses={
+        200: {
+            "description": "Элемент найден"
+        },
+        404: {
+            "description": "Элемент не найден или удалён",
+            "content": {
+                "application/json": {
+                    "example": {"detail": "Item not found or has been deleted"}
+                }
+            }
+        },
+    },
+)
+def get_item_by_id(
+    item_id: UUID,
+    db: Database = Depends(get_db),
+):
+    item = ItemService.get_item_by_id_cached(db, item_id)
+    if not item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Item not found or has been deleted",
+        )
+    return item
 
 @router.get(
     "",
@@ -101,17 +133,10 @@ def create_item(
 )
 def get_items(
     pagination: PaginationParams = Depends(),
-    db: Session = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     """Получить список активных элементов с пагинацией"""
-    items, total = ItemService.get_items_paginated(db, pagination)
-    
-    return get_paginated_response(
-        items=items,
-        total=total,
-        page=pagination.page,
-        limit=pagination.limit
-    )
+    return ItemService.get_items_paginated_cached(db, pagination)
 
 @router.put(
     "/{item_id}",
@@ -163,10 +188,10 @@ def get_items(
     }
 )
 def update_item_full(
-    item_id: str,
+    item_id: UUID,
     item_data: ItemCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(AuthService.get_current_user)
+    db: Database = Depends(get_db),
+    current_user: UserDoc = Depends(AuthService.get_current_user)
 ):
     """Полностью обновить элемент (только владелец)"""
     # Проверяем владение
@@ -234,10 +259,10 @@ def update_item_full(
     }
 )
 def update_item_partial(
-    item_id: str,
+    item_id: UUID,
     item_data: ItemUpdate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(AuthService.get_current_user)
+    db: Database = Depends(get_db),
+    current_user: UserDoc = Depends(AuthService.get_current_user)
 ):
     """Частично обновить элемент (только владелец)"""
     # Проверяем владение
@@ -291,9 +316,9 @@ def update_item_partial(
     }
 )
 def delete_item(
-    item_id: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(AuthService.get_current_user)
+    item_id: UUID,
+    db: Database = Depends(get_db),
+    current_user: UserDoc = Depends(AuthService.get_current_user)
 ):
     """Мягкое удаление элемента (только владелец)"""
     # Проверяем владение
